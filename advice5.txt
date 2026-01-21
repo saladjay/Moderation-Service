@@ -1,0 +1,414 @@
+太好了，你现在问的这四点，**正是一个“可长期演进的用户画像 + 向量系统”的核心工程规范**。
+很多团队做到中期系统崩溃，几乎都是因为这四件事当初没设计好。
+
+我给你一套**可以直接落地的“工业级规范方案”**，分四部分：
+
+---
+
+# 一、Profile Version 演进规范（Schema 演进标准）
+
+目标：
+
+> 新增字段不破坏旧数据，
+> 新老画像可以长期共存，
+> 系统永远知道“这条数据当时长什么样”。
+
+## 1. Profile Version 命名规范（强烈建议）
+
+```text
+v1.0  基础画像：年龄、性别、人设、亲密阶段
+v1.1  增加 tags
+v2.0  增加 chat_style, attachment
+v3.0  增加 emotion_state, risk_tags
+```
+
+规则：
+
+* **主版本号（v1 → v2）**：语义结构有明显变化
+* **次版本号（v1.1）**：只加字段，不改含义
+
+每条样本必须存：
+
+```json
+"profile_version": "v2.0"
+```
+
+---
+
+## 2. Profile 演进三条铁律（非常重要）
+
+### 铁律 1：只允许“新增字段”，禁止重命名、改语义
+
+❌ 错误做法：
+
+* 把 `persona` 改名为 `personality_type`
+* 把 `intimacy_stage` 从 1~5 改成 1~10
+
+正确做法：
+
+* 新增字段：
+
+  * `persona` 保留
+  * 新增 `personality_type_v2`
+
+### 铁律 2：老字段永远可读，不强制补齐
+
+老样本：
+
+```json
+{
+  "profile_version": "v1.0",
+  "raw_profile": {
+    "age": 26,
+    "gender": "female",
+    "persona": "内向型",
+    "intimacy_stage": 2
+  }
+}
+```
+
+新样本：
+
+```json
+{
+  "profile_version": "v3.0",
+  "raw_profile": {
+    "age": 26,
+    "gender": "female",
+    "persona": "内向型",
+    "intimacy_stage": 2,
+    "chat_style": "slow",
+    "attachment": "anxious",
+    "emotion_state": "lonely"
+  }
+}
+```
+
+系统要天然支持“字段缺失”。
+
+### 铁律 3：业务逻辑永远**按 version 分支处理**
+
+```python
+if profile_version.startswith("v1"):
+    parse_v1_profile(...)
+elif profile_version.startswith("v2"):
+    parse_v2_profile(...)
+```
+
+---
+
+# 二、Profile Summary 自动生成模板系统（这是整个系统的核心）
+
+你现在最关键的资产是：
+
+> **profile_summary 是 embedding 的“语义接口层”**
+> raw_profile 是内部结构层
+> summary 是对外语义层
+
+## 1. 模板系统的基本结构
+
+我强烈建议你做成“版本化模板”：
+
+```python
+PROFILE_SUMMARY_TEMPLATES = {
+
+    "v1.0": """
+年龄:{age}
+性别:{gender}
+人设:{persona}
+亲密阶段:{intimacy_stage}
+""",
+
+    "v2.0": """
+年龄:{age}
+性别:{gender}
+人设:{persona}
+亲密阶段:{intimacy_stage}
+沟通风格:{chat_style}
+依恋类型:{attachment}
+""",
+
+    "v3.0": """
+年龄:{age}
+性别:{gender}
+人设:{persona}
+亲密阶段:{intimacy_stage}
+沟通风格:{chat_style}
+依恋类型:{attachment}
+情绪状态:{emotion_state}
+风险标签:{risk_tags}
+"""
+}
+```
+
+生成函数：
+
+```python
+def build_profile_summary(raw_profile: dict, profile_version: str) -> str:
+    template = PROFILE_SUMMARY_TEMPLATES[profile_version]
+
+    def safe_get(k):
+        v = raw_profile.get(k)
+        if v is None:
+            return "未知"
+        if isinstance(v, list):
+            return ",".join(v)
+        return str(v)
+
+    summary = template.format(**{k: safe_get(k) for k in raw_profile.keys()})
+    return summary.strip()
+```
+
+---
+
+## 2. 非常重要的设计原则：**新字段只追加，不重排顺序**
+
+为什么？
+
+因为 embedding 对“上下文结构”是敏感的。
+
+正确：
+
+```
+v1:
+年龄 性别 人设 亲密阶段
+
+v2:
+年龄 性别 人设 亲密阶段
+沟通风格 依恋类型
+
+v3:
+年龄 性别 人设 亲密阶段
+沟通风格 依恋类型
+情绪状态 风险标签
+```
+
+这样：
+
+* 老字段在文本中的**相对位置稳定**
+* 新老 embedding 空间“连续性最好”
+
+---
+
+# 三、Embedding 版本切换策略（极其重要，很多团队死在这里）
+
+你未来**一定会**：
+
+* 换 embedding 模型
+* 换输入模板
+* 增加字段
+
+所以你必须从第一天就做：**Embedding 版本隔离**。
+
+## 1. 每条向量必须记录三件事
+
+```json
+{
+  "embedding_model": "text-embedding-3-large",
+  "embedding_version": "2025-01",
+  "profile_version": "v2.0"
+}
+```
+
+## 2. 向量库分 Collection（或逻辑分区）
+
+例如：
+
+```
+collection: intimacy_emb_v2025_01
+collection: intimacy_emb_v2025_06
+```
+
+规则：
+
+* **不同 embedding_version 的向量绝不混检**
+* 每次检索只在“当前激活版本”内查
+
+---
+
+## 3. Embedding 切换的标准流程（工业级做法）
+
+当你要切新模型 / 新模板时：
+
+### 阶段 1：双写期
+
+```
+新样本：
+- 生成 old_embedding -> 存旧库
+- 生成 new_embedding -> 存新库
+```
+
+### 阶段 2：灰度期
+
+* 线上请求：
+
+  * 50% 用新库
+  * 50% 用旧库
+* 比较：
+
+  * 命中率
+  * 复用率
+  * 准确率
+
+### 阶段 3：切主库
+
+* 检索只用新库
+* 旧库冷冻，不删除
+
+---
+
+# 四、最难的部分：新增字段后，如何评估“是否需要重算历史 embedding”？
+
+这是你问的**最专业的问题之一**。
+
+我先给你结论，再讲方法：
+
+> **只有当“新字段对语义判断有显著信息增益”时，才值得重算历史 embedding。
+> 否则：永远不要为新增字段大规模重算。**
+
+---
+
+## 1. 判断是否“值得重算”的四个标准（工程可执行）
+
+你可以建立一个评估 checklist：
+
+### 标准 1：新字段是否影响“亲密度语义主轴”？
+
+例如：
+
+* chat_style（沟通风格）→ 有影响
+* attachment（依恋类型）→ 有影响
+* device_type（设备类型）→ 几乎无影响
+
+### 标准 2：新字段是否参与决策逻辑？
+
+如果你未来：
+
+```python
+if attachment == "anxious":
+    intimacy_threshold -= 0.1
+```
+
+那这个字段就**强烈影响决策** → 值得重算。
+
+### 标准 3：新字段在新样本中覆盖率是否足够高？
+
+如果：
+
+* 新字段覆盖率 < 30%
+* 那你即使重算，检索时大多数样本仍然缺失
+
+→ 不值得。
+
+### 标准 4：A/B 实验验证“新 embedding 是否显著更好”
+
+这是最重要的。
+
+---
+
+## 2. 工业级评估方法：Shadow Embedding 实验
+
+做法：
+
+1. 抽样 1%~5% 历史样本
+2. 用新模板 + 新字段，重算 embedding
+3. 建一个 shadow collection
+4. 对同一批线上请求：
+
+* old_embedding 检索命中率
+* new_embedding 检索命中率
+* 复用率
+* 误判率
+
+如果你看到：
+
+* 复用率提升 ≥ 10%
+* 或 误判率下降明显
+
+→ 值得重算历史库。
+
+否则：
+
+→ 只对新样本使用新字段，不动老数据。
+
+---
+
+## 3. 一个非常实用的策略：**“字段分层注入”**
+
+你不必一次性把新字段注入 embedding。
+
+例如：
+
+* Level 1（核心层）：
+
+  * 年龄、性别、人设、亲密阶段
+
+* Level 2（增强层）：
+
+  * chat_style, attachment
+
+* Level 3（高级层）：
+
+  * emotion_state, risk_tags
+
+你可以：
+
+* v1 embedding：只用 Level 1
+* v2 embedding：Level 1 + Level 2
+* v3 embedding：全部
+
+这样：
+
+* 老版本仍然有价值
+* 新版本逐步增强
+* 不需要一次性重算全部历史
+
+---
+
+# 五、最后给你一套“可直接写进技术规范文档的总结”
+
+你完全可以在你们团队内部定下这几条：
+
+### Profile 演进规范
+
+1. raw_profile 永远 JSON 化存储
+2. 每条样本必须记录 profile_version
+3. 只允许新增字段，禁止改语义
+
+### Summary 生成规范
+
+1. profile_summary 由版本化模板生成
+2. 老字段顺序永远不变
+3. 新字段只追加
+
+### Embedding 规范
+
+1. 每条向量必须记录：
+
+   * embedding_model
+   * embedding_version
+   * profile_version
+
+2. 不同 embedding_version 物理隔离
+
+### 重算 embedding 决策规范
+
+只有当：
+
+* 新字段影响核心语义
+* 且 A/B 实验证明显著收益
+
+才允许启动历史重算任务。
+
+---
+
+如果你愿意，我下一步可以直接帮你：
+
+* 写一份《User Profile Schema & Embedding Versioning 设计规范》模板
+* 给你一个：
+
+  * profile_summary 生成器代码
+  * embedding 管理器类
+  * 向量库切换的工程骨架
+
+这个已经是**平台级中台能力设计**了，非常适合你现在这个项目阶段。

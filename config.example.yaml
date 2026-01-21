@@ -1,0 +1,69 @@
+# Moderation Service Configuration Example (YAML)
+# 
+# This file demonstrates how to configure the moderation service using YAML.
+# Copy this file to config.yaml and modify as needed.
+#
+# Configuration priority: Environment Variables > Config File > Defaults
+
+# Plugin Configuration
+# Configure individual moderation plugins
+plugins:
+  # Intimacy checker plugin
+  intimacy:
+    enabled: true                    # Enable/disable this plugin
+    threshold: 0.6                   # Moderation threshold (0.0-1.0)
+    retrieval_threshold: 0.95        # Vector retrieval similarity threshold
+    use_vector_store: true           # Enable vector store for sample retrieval
+    use_cache: true                  # Enable Redis cache for third-party API results
+    use_third_party: false           # Enable third-party API calls (e.g., OpenAI)
+
+  # Safety checker plugin (future)
+  # safety:
+  #   enabled: false
+  #   threshold: 0.7
+  #   retrieval_threshold: 0.95
+  #   use_vector_store: true
+  #   use_cache: true
+  #   use_third_party: false
+
+# Policy Configuration
+# Define decision-making policies
+policies:
+  # Default policy - balanced approach
+  default:
+    name: default
+    description: "Balanced policy for general use"
+    priority_order:
+      - reject      # Highest priority
+      - rewrite
+      - warn
+      - pass        # Lowest priority
+
+  # Strict policy - more conservative
+  strict:
+    name: strict
+    description: "Strict policy for sensitive content"
+    priority_order:
+      - reject
+      - rewrite
+      - warn
+      - pass
+
+  # Permissive policy - more lenient
+  permissive:
+    name: permissive
+    description: "Permissive policy for casual content"
+    priority_order:
+      - reject
+      - warn
+      - pass
+      - rewrite
+
+# Default Settings
+default_policy: default              # Default policy to use
+default_dimensions:                  # Default moderation dimensions
+  - intimacy
+
+# Note: Infrastructure settings (Redis, Qdrant, PostgreSQL, etc.) 
+# should be configured via environment variables for security.
+# See .env.example for details.

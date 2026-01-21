@@ -1,0 +1,324 @@
+太好了，**Python + FastAPI** 非常适合你这个「可扩展内容审核 / 质量门控服务」的定位，而且与你现在在做的“用户画像 + 对话推进”体系也高度匹配。
+
+下面我直接给你一个**可以两周内上线的 Moderation Service MVP 架构骨架**，专门围绕你当前的目标：
+
+* 先只做：亲密度审核
+* 但结构上天然支持：多审核维度、第三方平台、缓存、策略路由
+
+你可以直接作为工程起点。
+
+---
+
+## 一、整体项目结构（可扩展版 MVP）
+
+```text
+moderation_service/
+├── app/
+│   ├── main.py                # FastAPI 入口
+│   ├── api/
+│   │   └── moderation.py     # 路由层
+│   ├── core/
+│   │   ├── pipeline.py       # Pipeline 执行器
+│   │   ├── policy.py         # 策略引擎
+│   │   └── router.py         # 维度路由
+│   ├── plugins/
+│   │   ├── base.py           # ModerationPlugin 接口
+│   │   ├── intimacy.py       # 亲密度审核插件
+│   │   ├── safety.py         # 未来：违规审核
+│   │   └── anthro.py         # 未来：拟人度
+│   ├── cache/
+│   │   ├── base.py
+│   │   └── redis_cache.py
+│   ├── third_party/
+│   │   └── openai_client.py  # 第三方调用封装（可选）
+│   ├── models/
+│   │   └── schemas.py        # Pydantic 请求/响应
+│   └── utils/
+│       └── text_norm.py
+├── config/
+│   └── settings.yaml
+└── requirements.txt
+```
+
+---
+
+## 二、核心接口：ModerationPlugin 抽象
+
+`app/plugins/base.py`
+
+```python
+from abc import ABC, abstractmethod
+from typing import Dict, Any
+
+class ModerationPlugin(ABC):
+    name: str
+
+    @abstractmethod
+    async def check(self, text: str, context: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        返回统一格式：
+        {
+            "score": float,          # 0~1
+            "label": "pass" | "warn" | "rewrite" | "reject",
+            "reason": str,
+            "extra": dict
+        }
+        """
+        pass
+```
+
+---
+
+## 三、亲密度审核插件示例（规则 + 可扩展模型位）
+
+`app/plugins/intimacy.py`
+
+```python
+from .base import ModerationPlugin
+from typing import Dict, Any
+import re
+
+class IntimacyChecker(ModerationPlugin):
+    name = "intimacy"
+
+    def __init__(self, threshold: float = 0.6):
+        self.threshold = threshold
+
+    async def check(self, text: str, context: Dict[str, Any]) -> Dict[str, Any]:
+        # 1. 规则特征（示例）
+        rule_score = self.rule_based_score(text)
+
+        # 2. 预留：本地模型
+        local_score = None  # TODO: 接你自己的分类模型
+
+        # 3. 预留：第三方模型
+        third_score = None  # TODO: 可选调用外部API
+
+        final_score = self.fuse(rule_score, local_score, third_score)
+
+        label = "pass" if final_score >= self.threshold else "rewrite"
+
+        return {
+            "score": final_score,
+            "label": label,
+            "reason": f"intimacy_score={final_score:.2f}",
+            "extra": {
+                "rule": rule_score,
+                "local": local_score,
+                "third": third_score
+            }
+        }
+
+    def rule_based_score(self, text: str) -> float:
+        # 非常简化的示例
+        keywords = ["喜欢你", "想你", "亲爱的", "抱抱", "在一起"]
+        hit = sum(1 for k in keywords if k in text)
+        return min(1.0, hit / 3.0)
+
+    def fuse(self, rule, local, third):
+        scores = [s for s in [rule, local, third] if s is not None]
+        return sum(scores) / len(scores)
+```
+
+---
+
+## 四、Router：按审核维度路由插件
+
+`app/core/router.py`
+
+```python
+from app.plugins.intimacy import IntimacyChecker
+# from app.plugins.safety import SafetyChecker
+# from app.plugins.anthro import AnthropomorphicChecker
+
+PLUGIN_REGISTRY = {
+    "intimacy": IntimacyChecker,
+    # "safety": SafetyChecker,
+    # "anthro": AnthropomorphicChecker,
+}
+
+def build_plugins(dimensions: list):
+    plugins = []
+    for dim in dimensions:
+        if dim not in PLUGIN_REGISTRY:
+            raise ValueError(f"Unknown moderation dimension: {dim}")
+        plugins.append(PLUGIN_REGISTRY[dim]())
+    return plugins
+```
+
+---
+
+## 五、Pipeline 执行器：串行 / 并行都可扩展
+
+`app/core/pipeline.py`
+
+```python
+from typing import Dict, Any, List
+from app.plugins.base import ModerationPlugin
+
+async def run_pipeline(
+    text: str,
+    context: Dict[str, Any],
+    plugins: List[ModerationPlugin],
+    policy_engine
+):
+    results = {}
+
+    for plugin in plugins:
+        result = await plugin.check(text, context)
+        results[plugin.name] = result
+
+    decision = policy_engine.decide(results)
+
+    return decision, results
+```
+
+---
+
+## 六、Policy Engine：决定 Pass / Rewrite / Reject
+
+`app/core/policy.py`
+
+```python
+class PolicyEngine:
+
+    def __init__(self, policy_name: str = "default"):
+        self.policy_name = policy_name
+
+    def decide(self, results: dict):
+        # 你后期可以做成配置化
+        for name, res in results.items():
+            if res["label"] == "reject":
+                return {"final": "reject", "by": name}
+
+            if res["label"] == "rewrite":
+                return {"final": "rewrite", "by": name}
+
+        return {"final": "pass", "by": None}
+```
+
+---
+
+## 七、Cache 层：为第三方调用准备 input / result cache
+
+`app/cache/redis_cache.py`
+
+```python
+import hashlib
+import json
+import redis
+
+class ModerationCache:
+
+    def __init__(self, url="redis://localhost:6379/0"):
+        self.client = redis.Redis.from_url(url)
+
+    def make_key(self, model: str, text: str) -> str:
+        norm = text.strip().lower()
+        raw = f"{model}:{norm}"
+        return hashlib.sha256(raw.encode()).hexdigest()
+
+    def get(self, key: str):
+        val = self.client.get(key)
+        if val:
+            return json.loads(val)
+        return None
+
+    def set(self, key: str, value: dict, ttl: int = 86400):
+        self.client.setex(key, ttl, json.dumps(value))
+```
+
+第三方调用时：
+
+```python
+key = cache.make_key("openai_moderation_v1", text)
+
+cached = cache.get(key)
+if cached:
+    return cached
+
+result = call_third_party_api(text)
+cache.set(key, result)
+return result
+```
+
+---
+
+## 八、FastAPI 路由入口
+
+`app/api/moderation.py`
+
+```python
+from fastapi import APIRouter
+from app.models.schemas import ModerationRequest, ModerationResponse
+from app.core.router import build_plugins
+from app.core.pipeline import run_pipeline
+from app.core.policy import PolicyEngine
+
+router = APIRouter()
+
+@router.post("/moderation/check", response_model=ModerationResponse)
+async def moderation_check(req: ModerationRequest):
+    plugins = build_plugins(req.dimensions)
+    policy = PolicyEngine(req.policy or "default")
+
+    decision, results = await run_pipeline(
+        text=req.text,
+        context=req.context or {},
+        plugins=plugins,
+        policy_engine=policy
+    )
+
+    return {
+        "decision": decision,
+        "results": results
+    }
+```
+
+---
+
+## 九、请求 / 响应 Schema
+
+`app/models/schemas.py`
+
+```python
+from pydantic import BaseModel
+from typing import List, Dict, Any, Optional
+
+class ModerationRequest(BaseModel):
+    text: str
+    dimensions: List[str] = ["intimacy"]
+    context: Optional[Dict[str, Any]] = None
+    policy: Optional[str] = "default"
+
+class ModerationResponse(BaseModel):
+    decision: Dict[str, Any]
+    results: Dict[str, Any]
+```
+
+---
+
+## 十、关于你最关心的工程点，总结给你一句实话
+
+结合你现在的目标，我的强烈建议是：
+
+1. **第三方调用一定要包在你自己的 Adapter + Cache 后面**
+   不要裸调用任何平台 API。
+
+2. Cache 分三层最理想：
+
+   * 精确文本 cache
+   * 近似语义 cache（后期）
+   * 结果级 cache（不是原始模型输出）
+
+3. 亲密度审核**优先用规则 + 轻量模型**，第三方只是兜底。
+
+---
+
+如果你愿意，下一步我可以继续帮你设计：
+
+* 亲密度评分的特征体系（词汇、语气、推进度、风险）
+* 如何把“用户画像中的亲密度阶段”接入 Policy Engine
+* Rewrite 模式：自动把“不够亲密”的句子改写成“更合适的推进句”
+
+这个正好和你之前做的「对话推进关系模型」是强耦合的。

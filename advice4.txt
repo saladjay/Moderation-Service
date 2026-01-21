@@ -1,0 +1,265 @@
+这个问题问得**非常专业，而且是你们这个系统未来“能不能长期活下去”的关键点之一**。
+
+一句话先给你结论：
+
+> **用户画像字段一定会变，所以：
+> 绝对不要把用户画像当成“固定结构特征”，
+> 而要当成“版本化、可演化的语义对象”。**
+
+我从**数据层、embedding层、检索层、模型层**四个层面，给你一套“可长期演进”的设计方案。
+
+---
+
+## 一、核心原则：用户画像必须“Schema 可演化 + 版本化”
+
+你现在已经意识到：
+
+* 现在有：年龄、性别、人设、亲密度阶段
+* 未来可能有：性格、沟通风格、风险标签、依恋类型、情感状态……
+
+如果你一开始就用**强结构表字段**，后期一定会：
+
+* 频繁改表结构
+* 旧数据不可用
+* embedding 语义不一致
+
+### ✅ 正确做法：用户画像存为「版本化 JSON + 语义摘要」
+
+在数据库中：
+
+```json
+{
+  "profile_version": "v1",
+  "raw_profile": {
+    "age": 26,
+    "gender": "female",
+    "persona": "内向型",
+    "intimacy_stage": 2,
+    "tags": ["慢热"]
+  },
+  "profile_summary": "26岁女性，内向型人设，亲密阶段2，慢热"
+}
+```
+
+关键点：
+
+1. **raw_profile：完全 JSON 化，不做强表结构依赖**
+2. **profile_version：显式记录 schema 版本**
+3. **profile_summary：专门为 embedding 准备的“语义摘要字段”**
+
+---
+
+## 二、最重要的一点：embedding 输入必须“自描述 + 向后兼容”
+
+你现在用的是联合 embedding：
+
+```
+句子 + 用户画像
+```
+
+问题是：
+
+> 如果用户画像字段变了，老 embedding 还能用吗？
+
+答案是：
+
+> **只要你的 embedding 输入是“自然语言语义摘要”，而不是固定字段拼接，老向量依然可用。**
+
+### 推荐的 embedding 输入模板（强烈建议你从第一天就这样做）
+
+```python
+def build_profile_summary(raw_profile: dict, version: str) -> str:
+    """
+    把任意版本的用户画像，转成自然语言描述
+    """
+    if version == "v1":
+        return f"""
+        年龄:{raw_profile.get('age')}
+        性别:{raw_profile.get('gender')}
+        人设:{raw_profile.get('persona')}
+        亲密阶段:{raw_profile.get('intimacy_stage')}
+        标签:{','.join(raw_profile.get('tags', []))}
+        """
+
+    if version == "v2":
+        return f"""
+        年龄:{...}
+        性别:{...}
+        人设:{...}
+        亲密阶段:{...}
+        沟通风格:{raw_profile.get('chat_style')}
+        依恋类型:{raw_profile.get('attachment')}
+        风险标签:{raw_profile.get('risk_tags')}
+        """
+```
+
+然后：
+
+```python
+joint_input = f"""
+句子: {text}
+用户画像描述:
+{profile_summary}
+"""
+embedding = embed(joint_input)
+```
+
+**关键收益：**
+
+* 新增字段 = 只影响新样本的 profile_summary
+* 老样本 embedding **不需要重算**
+* 向量空间仍然“语义连续”
+
+这是业界处理 schema 演化的标准技巧。
+
+---
+
+## 三、检索层如何应对“不同版本画像”的混用？
+
+这是一个非常容易被忽略、但非常关键的问题。
+
+你会遇到这种情况：
+
+* 老样本：profile_version = v1
+* 新请求：profile_version = v3
+
+如果你直接混检，可能出现：
+
+* 相似度高，但画像条件不匹配
+* 或新字段影响排序不稳定
+
+### ✅ 推荐的检索策略：版本感知 + 软过滤
+
+在向量检索后，增加一层“结构过滤”：
+
+```python
+def filter_by_profile(candidates, query_profile):
+
+    result = []
+    for c in candidates:
+
+        # 1. 亲密阶段必须接近
+        if abs(c.raw_profile.get("intimacy_stage", -1) 
+               - query_profile.get("intimacy_stage", -1)) > 1:
+            continue
+
+        # 2. 如果新字段存在，优先匹配
+        if "chat_style" in query_profile:
+            if c.raw_profile.get("chat_style") is not None:
+                if c.raw_profile["chat_style"] != query_profile["chat_style"]:
+                    continue
+
+        result.append(c)
+
+    return result
+```
+
+也就是说：
+
+* embedding 负责“语义粗筛”
+* 结构字段负责“精筛”
+
+这样：
+
+* 新字段不会破坏老数据
+* 老数据仍然能贡献价值
+
+---
+
+## 四、数据库设计：为“字段不断增长”提前留好口子
+
+强烈不建议你把用户画像字段拆成很多列。
+
+### 推荐表结构：
+
+```sql
+CREATE TABLE intimacy_samples (
+    id UUID PRIMARY KEY,
+    text TEXT,
+    profile_version VARCHAR(16),
+    raw_profile JSONB,              -- 任意结构
+    profile_summary TEXT,           -- 当时用于 embedding 的摘要
+
+    intimacy_score FLOAT,
+    label VARCHAR(16),
+    confidence FLOAT,
+
+    model_provider VARCHAR(32),
+    model_version VARCHAR(64),
+
+    created_at TIMESTAMP
+);
+```
+
+好处：
+
+* 新增字段 = 不用改表
+* 你可以随时：
+
+  * 回放某个版本的画像
+  * 重新生成 profile_summary
+  * 重算 embedding（如果你哪天换模型）
+
+---
+
+## 五、一个非常关键的工程策略：**Embedding 版本化**
+
+这是很多团队会踩的坑，我提前帮你避掉。
+
+你一定要在样本中记录：
+
+```json
+{
+  "embedding_model": "text-embedding-3-large",
+  "embedding_version": "2025-01",
+  "profile_version": "v2"
+}
+```
+
+否则未来你：
+
+* 换 embedding 模型
+* 扩展 profile schema
+
+你会面对一个灾难性问题：
+
+> 不知道哪些向量是“可比的”，哪些必须重算。
+
+### 推荐策略：
+
+* 不同 embedding_model 的向量 **分不同 collection / 表**
+* 检索时只在“同一 embedding 版本空间”内做 ANN
+* 老版本慢慢冷冻，不急着重算
+
+---
+
+## 六、最重要的一句工程经验总结（非常值钱）
+
+结合你这个系统，我给你一句非常实用的原则：
+
+> **用户画像不是“特征向量”，而是“可演化的语义描述对象”。
+> embedding 的目标不是精确编码字段，而是稳定编码“用户状态语义”。**
+
+只要你做到：
+
+1. raw_profile 用 JSONB 存
+2. profile_summary 统一转自然语言
+3. embedding 输入自描述
+4. embedding / profile 都做版本化
+
+那么：
+
+* 新增字段不会破坏历史数据
+* 不需要大规模重算 embedding
+* 检索系统可以长期平滑演进
+
+---
+
+如果你愿意，我下一步可以帮你设计一份：
+
+* `profile_version` 的演进规范
+* profile_summary 自动生成模板系统
+* embedding 版本切换策略
+* 以及：**如何在新增字段后评估“是否需要重算历史 embedding”**
+
+这个问题，已经进入你们系统**长期可维护性设计的核心层**了。
